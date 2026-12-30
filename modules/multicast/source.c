@@ -45,9 +45,6 @@ struct mcsource {
 	struct aubuf *aubuf;
 	void         *sampv;
 
-	struct auresamp  resamp;
-	void            *sampv_rs;
-
 	struct list filtl;
 
 	struct mbuf     *rtp_mb;
@@ -82,7 +79,6 @@ static void mcsource_destructor(void *arg)
 
 	src->aubuf = mem_deref(src->aubuf);
 	src->sampv = mem_deref(src->sampv);
-	src->sampv_rs = mem_deref(src->sampv_rs);
 
 	src->rtp_mb = mem_deref(src->rtp_mb);
 	list_flush(&src->filtl);
@@ -175,36 +171,6 @@ static int send_aubuf(struct mcsource *src)
 	}
 
 	aubuf_read_auframe(src->aubuf, &af);
-	if (af.srate != src->ac->srate || af.ch != src->ac->ch) {
-		if (af.srate != src->resamp.irate ||
-		    af.ch != src->resamp.ich) {
-			debug ("mcsource: resampling resetup needed "
-				"(%u:%u -> %u:%u)\n",
-				af.srate, af.ch, src->ac->srate, src->ac->ch);
-			auresamp_init(&src->resamp);
-			err = auresamp_setup(&src->resamp, af.srate, af.ch,
-					     src->ac->srate, src->ac->ch);
-			if (err) {
-				warning ("mcsource: resampler setup failed "
-					"(%m)\n", err);
-				return err;
-			}
-		}
-
-		if (af.srate < src->ac->srate)
-			sampc = (src->resamp.orate * src->resamp.och
-				* PTIME) / 1000;
-
-		err = auresamp(&src->resamp, src->sampv_rs, &sampc,
-			       af.sampv, af.sampc);
-		if (err) {
-			warning ("mcsource: resampling failed (%m)\n", err);
-			return err;
-		}
-
-		auframe_update(&af, src->sampv_rs, sampc, af.timestamp);
-	}
-
 	for (le = src->filtl.head; le; le = le->next) {
 		struct aufilt_enc_st *st = le->data;
 		if (st->af && st->af->ench)
@@ -213,6 +179,7 @@ static int send_aubuf(struct mcsource *src)
 
 	if (err) {
 		warning("mcsource: aufilter encode: (%m)\n", err);
+		return err;
 	}
 
 	return send_af(src, &af);
@@ -339,6 +306,13 @@ static void src_gong_read_handler(struct auframe *af, void *arg)
 }
 
 
+static size_t prm_frame_size(const struct ausrc_prm *prm)
+{
+	return (prm->srate * prm->ch * PTIME / 1000) *
+	       aufmt_sample_size(prm->fmt);
+}
+
+
 /**
  * Threaded transmission loop
  *
@@ -349,14 +323,16 @@ static void src_gong_read_handler(struct auframe *af, void *arg)
 static int tx_thread(void *arg)
 {
 	struct mcsource *src = arg;
-	size_t sz = (src->ac->srate * src->ac->ch * PTIME / 1000) *
-		     aufmt_sample_size(src->mic_prm.fmt);
+	bool eof = re_atomic_rlx(&src->eof);
+	size_t sz = prm_frame_size(eof ? &src->mic_prm : &src->gong_prm);
 	uint64_t ts = 0;
+	int err = 0;
 
 	debug("mcsource: enter tx_thread loop\n");
 
 	while (re_atomic_rlx(&src->thr.run)) {
 		uint64_t now;
+		bool eof_now;
 		sys_msleep(4);
 
 		if (!re_atomic_rlx(&src->thr.run))
@@ -369,9 +345,19 @@ static int tx_thread(void *arg)
 			continue;
 
 		mtx_lock(&src->lock);
+		eof_now = re_atomic_rlx(&src->eof);
+		if (eof != eof_now) {
+			eof = eof_now;
+			sz = prm_frame_size(eof ? &src->mic_prm
+						: &src->gong_prm);
+		}
+
 		if (aubuf_cur_size(src->aubuf) >= sz)
-			send_aubuf(src);
+			err = send_aubuf(src);
 		mtx_unlock(&src->lock);
+
+		if (err)
+			break;
 
 		ts += PTIME;
 	}
@@ -462,7 +448,24 @@ out:
 
 
 /**
- * Set the up ausrc object for microphone
+ * Setup microphone source parameters
+ *
+ * @param src  Multicast source object
+ */
+static void setup_mic_prm(struct mcsource *src)
+{
+	src->mic_prm.fmt   = src->cfg->src_fmt ?
+			     src->cfg->src_fmt : AUFMT_S16LE;
+	src->mic_prm.srate = src->cfg->srate_src ?
+			     src->cfg->srate_src : src->ac->srate;
+	src->mic_prm.ch    = src->cfg->channels_src ?
+			     src->cfg->channels_src : src->ac->ch;
+	src->mic_prm.ptime = PTIME;
+}
+
+
+/**
+ * Setup ausrc object for microphone
  *
  * @param src   Multicast source object
  * @param ausrc Ausrc for microphone object
@@ -475,13 +478,6 @@ static int setup_ausrc_mic(struct mcsource *src, const struct ausrc *ausrc)
 
 	if (!src || !src->cfg || !ausrc)
 		return EINVAL;
-
-	src->mic_prm.fmt   = src->cfg->src_fmt ?
-			     src->cfg->src_fmt : AUFMT_S16LE;
-	src->mic_prm.srate = src->cfg->srate_src ? src->cfg->srate_src : 16000;
-	src->mic_prm.ch    = src->cfg->channels_src ?
-			     src->cfg->channels_src : 2;
-	src->mic_prm.ptime = PTIME;
 
 	src->src_mic = ausrc;
 	if (!src->src_mic_st) {
@@ -520,10 +516,9 @@ static int setup_buffers(struct mcsource *src)
 		aubuf_set_live(src->aubuf, false);
 
 	src->sampv = mem_zalloc(sample_bytes, NULL);
-	src->sampv_rs = mem_zalloc(sample_bytes, NULL);
-	if (!src->sampv || !src->sampv_rs) {
+	if (!src->sampv) {
 		err = ENOMEM;
-		warning ("mcsource: failed to allocate sample buffers (%m)\n",
+		warning ("mcsource: failed to allocate sample buffer (%m)\n",
 			 err);
 		goto out;
 	}
@@ -572,7 +567,7 @@ static int setup_aufilt(struct mcsource *src, struct list *aufiltl)
 			if (err) {
 				warning ("mcsource: audio filter %s setup "
 					"failed (%m)\n", af->name, err);
-				continue;
+				return err;
 			}
 
 			encst->af = af;
@@ -651,6 +646,8 @@ int mcsource_start(struct mcsource **srcp, const struct aucodec *ac,
 		goto out;
 	}
 
+	setup_mic_prm(mc_src);
+
 	err = setup_buffers(mc_src);
 	if (err) {
 		warning("mcsource: failed to allocate necessary buffers "
@@ -662,8 +659,6 @@ int mcsource_start(struct mcsource **srcp, const struct aucodec *ac,
 	mc_src->eofh = eofh;
 	mc_src->arg = arg;
 	mc_src->ts_ext = mc_src->ts_base = rand_u32();
-
-	auresamp_init(&mc_src->resamp);
 
 	err = setup_aufilt(mc_src, baresip_aufiltl());
 	if (err) {
